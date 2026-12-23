@@ -138,9 +138,84 @@ function path(t,a,count=600){
 function shoot(t,a,data){
  if(clock<t.ready||shots.filter(s=>s.t===t).length>=(t===bot?(clock>=6000?12:2):5))return;
  data=data||path(t,a);if(!data)return;
+ if(t===bot)t.aimUntil=clock+26;
  t.a=a;t.ready=clock+(t===bot?(clock>=6000?60:360):48);
  shots.push({t,data,k:muzzle,clear:t.ammo!==3,blast:t.ammo===3});t.ammo=0;tone(t===player?270:170)
 }
+function observe(){
+ const i=cell(player),h=bot.history??=[];
+ if(h.at(-1)!==i){
+  if(h.at(-2)===i){h.length=0;bot.loop=null}
+  if(bot.loop&&bot.loop[0]!==i)bot.loop=null;
+  if(bot.loop)bot.loop.push(bot.loop.shift());
+  const j=h.lastIndexOf(i);
+  if(j>=0&&h.length-j>=4)bot.loop=h.slice(j+1).concat(i);
+  h.push(i);if(h.length>64)h.shift();
+  bot.changed=clock
+ }
+ if(clock-bot.changed>140){bot.history=[i];bot.loop=null}
+}
+function clearRun(a,b){
+ const n=Math.ceil(dist(a,b)*24);
+ for(let k=1;k<=n;k++)if(blocked(a.x+(b.x-a.x)*k/n,a.y+(b.y-a.y)*k/n,.26))return false;
+ return true
+}
+function follow(){
+ const h=bot.history,j=h.lastIndexOf(cell(bot));
+ if(j<0||j===h.length-1||h.length<4||h.length-j>18)return;
+ for(let k=Math.min(h.length-1,j+4);k>j;k--){
+  const p=k===h.length-1?player:center(h[k]);
+  if(clearRun(bot,p))return p
+ }
+ return center(cell(bot))
+}
+// Estimate the other side of the loop without crossing the pursuit lane.
+function flank(){
+ const h=bot.history,start=cell(player),end=cell(bot);
+ if(h.length<4||start===end||clock-bot.changed>75||Math.hypot(player.vx,player.vy)<1)return false;
+ let way=bot.loop;
+ if(!way){
+  const prev=[],q=[start];prev[start]=start;
+  for(let i=0;i<q.length&&prev[end]==null;i++){
+   const u=q[i];
+   for(const v of links[u])if(prev[v]==null&&!(u===start&&v===h.at(-2))){
+    prev[v]=u;q.push(v)
+   }
+  }
+  if(prev[end]==null)return false;
+  way=[];
+  for(let v=end;v!==start;v=prev[v])way.unshift(v);
+  if(way.length<3||way.length>18)return false
+ }
+ const chase=follow()||route(),dx=chase.x-bot.x,dy=chase.y-bot.y;
+ if(Math.hypot(dx,dy)<.1)return false;
+ const p={x:player.x,y:player.y},ticks=420,fx=[],fy=[],bx=[],by=[];
+ let idx=0,target=center(start),b={x:bot.x,y:bot.y};
+ if((target.x-p.x)*player.vx+(target.y-p.y)*player.vy<=0)target=center(way[idx++]);
+ for(let k=muzzle+1;k<=ticks;k++){
+  const d=dist(p,target),s=Math.min(1,speed(player)/120/(d||1));
+  move(p,(target.x-p.x)*s,(target.y-p.y)*s);
+  if(d<.025)target=center(way[idx++%way.length]);
+  fx[k]=p.x;fy[k]=p.y;
+  if(k<55)move(b,plan.x*speed(bot)/120,plan.y*speed(bot)/120);
+  bx[k]=b.x;by[k]=b.y
+ }
+ let best=Infinity,angle;
+ const bearing=Math.atan2(dy,dx);
+ for(let i=-60;i<=60;i++){
+  const a=bearing+pi+i*D/240,data=path(bot,a,ticks);
+  if(!data)continue;
+  for(let k=muzzle+1;k<=ticks;k+=2){
+   const x=data[2*k],y=data[2*k+1];
+   if(k>muzzle+4&&k<95&&(x-bx[k])**2+(y-by[k])**2<(bot.ammo===3?.16:.058))break;
+   const e=(x-fx[k])**2+(y-fy[k])**2;
+   if(e<.095&&e+k*.00012<best){best=e+k*.00012;angle=a}
+  }
+ }
+ if(angle==null)return false;
+ shoot(bot,angle);return true
+}
+
 function route(){
  let from=cell(bot),goal=cell(player);
  if(dist(bot,player)>2.5){
@@ -158,7 +233,7 @@ function route(){
 }
 function evadeFinal(){
  const gap=dist(player,bot),safe=.74;
- const target=route();
+ const target=follow()||route();
  const bearing=Math.atan2(target.y-bot.y,target.x-bot.x);
  if(!shots.length&&gap>1){
   plan={x:cos(bearing),y:sin(bearing)};return
@@ -225,7 +300,12 @@ function counterfire(){
 }
 function attack(){
  if(clock<bot.ready||clock<aimAt)return;
- if(dist(bot,player)<7&&shots.filter(s=>s.t===bot).length<(clock>=6000?12:2))counterfire()
+ if(shots.filter(s=>s.t===bot).length>=(clock>=6000?12:2))return;
+ if(clock>=(bot.scan||0)&&dist(bot,player)>.99){
+  bot.scan=clock+24;
+  if(flank())return
+ }
+ if(dist(bot,player)<7)counterfire()
 }
 function burst(t){
  for(let i=0;i<18;i++)particles.push({x:t.x,y:t.y,a:rand()*D,life:35,color:t.color})
@@ -242,12 +322,14 @@ function tick(){
   t.vx=(t.x-ox)*120;t.vy=(t.y-oy)*120;
  }
  drive(player,x/Math.max(m,1),y/Math.max(m,1));
+ observe();
  if(held!=null||keys.Space)shoot(player,player.a);
  if(clock%(shots.length?2:4)===1)evadeFinal();
  if(clock===6000){bot.ready=Math.min(bot.ready,Math.max(6000,bot.ready-300));aimAt=clock}
  if(clock===6000||clock===1||(!contact&&dist(bot,player)<4&&clock>600)){tease();if(clock>1)contact=true}
  drive(bot,plan.x,plan.y);
- if(level===5&&dist(bot,player)<4)bot.a=Math.atan2(player.y-bot.y,player.x-bot.x);
+ if(clock<bot.aimUntil){}
+ else if(level===5&&dist(bot,player)<4)bot.a=Math.atan2(player.y-bot.y,player.x-bot.x);
  else if(plan.x||plan.y)bot.a=Math.atan2(plan.y,plan.x);
  attack();
  if(clock>=nextDrop){
